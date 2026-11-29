@@ -297,3 +297,41 @@ fn nesting_is_limited(#[values("not", "some", "data", "annotation")] kind: &str)
     let e = nom_read_on_small_stack(nested_frame(kind, 100_000)).unwrap_err();
     assert!(e.contains("nested more than"), "{e}");
 }
+
+/// Each item comes with the bytes of its unit in the input, without the space
+/// and comments after it, however the input is cut into reads; a byte order
+/// mark, line breaks and characters beyond U+FFFF count as the bytes they are.
+#[test]
+fn stream_spans_are_the_bytes_of_the_units() {
+    let doc = "\u{FEFF}Prefix: : <http://e.com/>\r\n\
+               Ontology: <http://e.com/o>\r\n\r\n\
+               Class: :A\r\n    Annotations: :label \"\u{1F600}\"\r\n    \
+               SubClassOf: :B, :C # \u{1F600}\r\n\r\n\
+               DisjointClasses: :A, :D\r\n";
+    let frame = "Class: :A\r\n    Annotations: :label \"\u{1F600}\"\r\n    SubClassOf: :B, :C";
+    for chunk in [1, 2, 3, 5, 64, 1 << 20] {
+        let mut reader = super::Reader::<RcStr, _, _>::new(doc.as_bytes(), Default::default())
+            .with_chunk_size(chunk);
+        let mut spans: Vec<(&str, usize)> = Vec::new();
+        while let Some(item) = reader.next_spanned() {
+            let (span, _) = item.unwrap_or_else(|e| panic!("chunk {chunk}: {e}"));
+            match spans.last_mut() {
+                Some((last, n)) if *last == &doc[span.clone()] => *n += 1,
+                _ => spans.push((&doc[span], 1)),
+            }
+        }
+        let units: Vec<&str> = spans.iter().map(|(s, _)| *s).collect();
+        assert_eq!(
+            units,
+            [
+                "Prefix: : <http://e.com/>",
+                "Ontology: <http://e.com/o>",
+                frame,
+                "DisjointClasses: :A, :D",
+            ],
+            "chunk size {chunk}"
+        );
+        // The frame stands for its declaration, the annotation and two axioms.
+        assert_eq!(spans[2].1, 4, "chunk size {chunk}");
+    }
+}

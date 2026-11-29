@@ -272,3 +272,36 @@ fn nesting_is_limited(#[values("complement", "some", "data", "annotation")] kind
     let e = nom_read_on_small_stack(nested_axiom(kind, 100_000)).unwrap_err();
     assert!(e.contains("nested more than"), "{e}");
 }
+
+/// Each item comes with the bytes of its element in the input, however the
+/// input is cut into reads; a byte order mark, line breaks and characters
+/// beyond U+FFFF count as the bytes they are.
+#[test]
+fn stream_spans_are_the_bytes_of_the_elements() {
+    let doc = "\u{FEFF}Prefix(:=<http://e.com/>)\r\n\
+               Ontology(<http://e.com/o> <http://e.com/v>\r\n \
+               Import(<http://e.com/i>)\r\n \
+               Annotation(:p \"\u{1F600}\")\r\n \
+               Declaration(Class(:C)) # \u{1F600}\r\n \
+               SubClassOf(:C :D))\r\n";
+    let expected = [
+        "Prefix(:=<http://e.com/>)",
+        "<http://e.com/o> <http://e.com/v>",
+        "Import(<http://e.com/i>)",
+        "Annotation(:p \"\u{1F600}\")",
+        "Declaration(Class(:C))",
+        "SubClassOf(:C :D)",
+    ];
+    for chunk in [1, 2, 3, 5, 64, 1 << 20] {
+        let build = crate::model::Build::new_rc();
+        let mut reader =
+            super::Reader::new(doc.as_bytes(), crate::io::ParserConfiguration::new(&build))
+                .with_chunk_size(chunk);
+        let mut spans = Vec::new();
+        while let Some(item) = reader.next_spanned() {
+            let (span, _) = item.unwrap_or_else(|e| panic!("chunk {chunk}: {e}"));
+            spans.push(&doc[span]);
+        }
+        assert_eq!(spans, expected, "chunk size {chunk}");
+    }
+}

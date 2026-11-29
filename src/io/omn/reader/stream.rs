@@ -14,6 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{BufRead, Read};
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use curie::PrefixMapping;
 use nom::error::ParseError;
@@ -153,6 +154,8 @@ enum Step<A: ForIRI> {
     Unit {
         /// Bytes of `buf` the unit used, from `pos`.
         used: usize,
+        /// The bytes of the unit itself, from `pos`, without the space after it.
+        span: Range<usize>,
         items: Vec<Item<A>>,
         prefix: Option<(String, String)>,
         phase: Phase,
@@ -178,10 +181,13 @@ pub struct Reader<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> {
     pos: usize,
     origin: Origin,
     tail: Vec<u8>,
+    /// The length of the byte order mark before the document, if any.
+    bom: usize,
     eof: bool,
     started: bool,
     phase: Phase,
-    pending: VecDeque<Item<A>>,
+    /// Items of the last unit not yielded yet, with the bytes of the unit in the input.
+    pending: VecDeque<(Range<usize>, Item<A>)>,
     min_chunk: usize,
     _marker: PhantomData<A>,
 }
@@ -197,6 +203,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
             pos: 0,
             origin: Origin::default(),
             tail: Vec::new(),
+            bom: 0,
             eof: false,
             started: false,
             phase: Phase::Top,
@@ -242,7 +249,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
     fn fill(&mut self) -> Result<(), HornedError> {
         if !self.started {
             self.started = true;
-            crate::io::skip_bom(&mut self.input)?;
+            self.bom = crate::io::skip_bom_len(&mut self.input)?;
         }
         let consumed = &self.buf[..self.pos];
         self.origin = self.origin.advance(consumed);
@@ -323,7 +330,8 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
             }
             match unit {
                 Some((rest, unit)) if sp(rest).is_empty() => {
-                    return self.convert_unit(start, end, slice, unit, build);
+                    let span = start..end - rest.len();
+                    return self.convert_unit(span, end, slice, unit, build);
                 }
                 result => {
                     if last {
@@ -346,12 +354,13 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
 
     fn convert_unit(
         &self,
-        start: usize,
+        span: Range<usize>,
         end: usize,
         slice: &str,
         unit: Unit<'_>,
         build: &Build<A>,
     ) -> Step<A> {
+        let start = span.start;
         let used = end;
         let mut items = Vec::new();
         let mut prefix = None;
@@ -437,6 +446,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
         }
         Step::Unit {
             used,
+            span,
             items,
             prefix,
             phase,
@@ -445,7 +455,6 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
 
     /// The trailing block of functional syntax axioms.
     fn general_axioms(&self, start: usize, body: &str) -> Step<A> {
-        let _ = start;
         let axioms = body.strip_prefix(GENERAL_AXIOMS).unwrap_or(body).trim();
         let mut items = Vec::new();
         if !axioms.is_empty() {
@@ -476,15 +485,33 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
                 }
             }
         }
+        let used = self.buf.len() - self.pos;
         Step::Unit {
-            used: self.buf.len() - self.pos,
+            used,
+            span: start..start + body.trim_end().len(),
             items,
             prefix: None,
             phase: Phase::Done,
         }
     }
 
-    fn next_item(&mut self) -> Result<Option<Item<A>>, HornedError> {
+    /// The next item with the bytes of the input its unit takes: a prefix
+    /// declaration, the header, a frame, a rule, a `Misc` axiom or the general
+    /// axioms, without the space and comments after it. A unit gives several
+    /// items, all with its bytes.
+    pub fn next_spanned(&mut self) -> Option<crate::io::Result<(Range<usize>, Item<A>)>> {
+        match self.next_item() {
+            Ok(Some(item)) => Some(Ok(item)),
+            Ok(None) => None,
+            Err(e) => {
+                self.phase = Phase::Done;
+                self.pending.clear();
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn next_item(&mut self) -> Result<Option<(Range<usize>, Item<A>)>, HornedError> {
         loop {
             if let Some(it) = self.pending.pop_front() {
                 return Ok(Some(it));
@@ -498,17 +525,21 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
                 Step::Error(e) => return Err(e),
                 Step::Unit {
                     used,
+                    span,
                     items,
                     prefix,
                     phase,
                 } => {
+                    let at = self.bom + self.origin.offset + self.pos;
+                    let span = at + span.start..at + span.end;
                     self.pos += used;
                     self.phase = phase;
                     if let Some((name, iri)) = prefix {
                         // Checked in `convert_unit`.
                         let _ = self.mapping.add_prefix(&name, &iri);
                     }
-                    self.pending.extend(items);
+                    self.pending
+                        .extend(items.into_iter().map(|item| (span.clone(), item)));
                 }
             }
         }
@@ -550,15 +581,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Iterator for Reader<A, R, B> {
     type Item = crate::io::Result<Item<A>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.next_item() {
-            Ok(Some(item)) => Some(Ok(item)),
-            Ok(None) => None,
-            Err(e) => {
-                self.phase = Phase::Done;
-                self.pending.clear();
-                Some(Err(e))
-            }
-        }
+        self.next_spanned().map(|item| item.map(|(_, item)| item))
     }
 }
 
