@@ -225,8 +225,9 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
         self.mapping
     }
 
-    /// Use these declarations, as if every frame had been read already.
-    pub(super) fn with_declarations(mut self, decls: Declarations<A>) -> Self {
+    /// Use these declarations, as if every frame had been read already (see
+    /// [`declarations`](super::declarations)).
+    pub fn with_declarations(mut self, decls: Declarations<A>) -> Self {
         self.decls = RefCell::new(decls);
         self
     }
