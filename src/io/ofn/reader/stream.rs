@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, Read};
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use curie::PrefixMapping;
 use nom::Err;
@@ -210,6 +211,8 @@ pub struct Reader<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> {
     origin: Origin,
     /// The start of a UTF-8 sequence cut by the end of the last read.
     tail: Vec<u8>,
+    /// The length of the byte order mark before the document, if any.
+    bom: usize,
     eof: bool,
     started: bool,
     phase: Phase,
@@ -229,6 +232,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
             pos: 0,
             origin: Origin::default(),
             tail: Vec::new(),
+            bom: 0,
             eof: false,
             started: false,
             phase: Phase::Top,
@@ -261,7 +265,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
     fn fill(&mut self) -> Result<(), HornedError> {
         if !self.started {
             self.started = true;
-            crate::io::skip_bom(&mut self.input)?;
+            self.bom = crate::io::skip_bom_len(&mut self.input)?;
         }
         let consumed = &self.buf[..self.pos];
         self.origin = self.origin.advance(consumed);
@@ -361,7 +365,31 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
         StreamComponent::Component(AnnotatedComponent::new(c, BTreeSet::new()))
     }
 
-    fn next_item(&mut self) -> Result<Option<StreamComponent<AnnotatedComponent<A>>>, HornedError> {
+    /// The bytes of the input from `start` to `end` of `buf`.
+    fn span(&self, start: usize, end: usize) -> Range<usize> {
+        let at = self.bom + self.origin.offset;
+        at + start..at + end
+    }
+
+    /// The next item with the bytes of the input its element takes: a
+    /// prefix declaration, the ontology IRI and version IRI, an import, an
+    /// ontology annotation or an axiom, without the space around it.
+    pub fn next_spanned(
+        &mut self,
+    ) -> Option<crate::io::Result<(Range<usize>, StreamComponent<AnnotatedComponent<A>>)>> {
+        match self.next_item() {
+            Ok(Some(item)) => Some(Ok(item)),
+            Ok(None) => None,
+            Err(e) => {
+                self.phase = Phase::Done;
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn next_item(
+        &mut self,
+    ) -> Result<Option<(Range<usize>, StreamComponent<AnnotatedComponent<A>>)>, HornedError> {
         loop {
             match self.phase {
                 Phase::Done => return Ok(None),
@@ -393,7 +421,8 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
                                 )
                             })?;
                             self.pos = f.end;
-                            return Ok(Some(StreamComponent::Prefix(name, iri)));
+                            let span = self.span(f.start, f.end);
+                            return Ok(Some((span, StreamComponent::Prefix(name, iri))));
                         }
                         _ => return Err(self.error_at(f.start, "`Prefix` or `Ontology`")),
                     }
@@ -401,12 +430,15 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
 
                 Phase::Header => {
                     let mut id = OntologyID::default();
+                    let mut span: Option<Range<usize>> = None;
                     for stage in 0..2 {
                         let f = self.peek_element(false)?;
                         if f.kind != Kind::Token {
                             break;
                         }
                         let x = self.parse(f.end, iri)?;
+                        let token = self.span(f.start, f.end);
+                        span = Some(span.map_or(token.clone(), |s| s.start..token.end));
                         self.pos = f.end;
                         if stage == 0 {
                             id.iri = Some(x);
@@ -416,8 +448,8 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
                     }
                     self.phase = Phase::Imports;
                     // An anonymous ontology has no OntologyID.
-                    if id.iri.is_some() {
-                        return Ok(Some(Self::component(id)));
+                    if let (Some(_), Some(span)) = (&id.iri, span) {
+                        return Ok(Some((span, Self::component(id))));
                     }
                 }
 
@@ -450,7 +482,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Reader<A, R, B> {
                                 }
                             };
                             self.pos = f.end;
-                            return Ok(Some(item));
+                            return Ok(Some((self.span(f.start, f.end), item)));
                         }
                     }
                 }
@@ -475,14 +507,7 @@ impl<A: ForIRI, R: BufRead, B: AsRef<Build<A>>> Iterator for Reader<A, R, B> {
     type Item = crate::io::Result<StreamComponent<AnnotatedComponent<A>>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.next_item() {
-            Ok(Some(item)) => Some(Ok(item)),
-            Ok(None) => None,
-            Err(e) => {
-                self.phase = Phase::Done;
-                Some(Err(e))
-            }
-        }
+        self.next_spanned().map(|item| item.map(|(_, item)| item))
     }
 }
 
