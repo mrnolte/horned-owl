@@ -18,9 +18,10 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
+pub use convert::Declarations;
 pub use stream::{Reader, read_to_stream};
 
-use convert::{Conv, Declarations};
+use convert::Conv;
 use syntax::{Syntax, sp};
 
 /// Read an ontology in Manchester Syntax.
@@ -51,6 +52,14 @@ pub fn read<
         }
     }
     Ok((ont, reader.into_prefixes()))
+}
+
+/// The data properties and datatypes `text`, a Manchester Syntax document,
+/// declares with `DataProperty:` and `Datatype:` frames. A [`Reader`] of a
+/// part of the document reads its restrictions as in the whole document when
+/// it is given these ([`Reader::with_declarations`]).
+pub fn declarations<A: ForIRI>(text: &str, build: &Build<A>) -> Declarations<A> {
+    stream::prescan(text, build)
 }
 
 /// Parse a Manchester Syntax class expression from a string.

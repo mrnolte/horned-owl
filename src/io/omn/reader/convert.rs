@@ -16,8 +16,11 @@ use super::syntax::*;
 pub type CR<'a, T> = Result<T, PErr<'a>>;
 
 /// `DataProperty:` and `Datatype:` frame subjects seen so far.
+#[derive(Clone, Debug)]
 pub struct Declarations<A: ForIRI> {
+    /// The subjects of `DataProperty:` frames.
     pub data_props: HashSet<IRI<A>>,
+    /// The subjects of `Datatype:` frames.
     pub datatypes: HashSet<IRI<A>>,
 }
 

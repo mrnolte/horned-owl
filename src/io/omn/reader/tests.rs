@@ -335,3 +335,34 @@ fn stream_spans_are_the_bytes_of_the_units() {
         assert_eq!(spans[2].1, 4, "chunk size {chunk}");
     }
 }
+
+/// A part of a document read with the declarations of the whole reads a
+/// restriction on a data property declared elsewhere as a data restriction.
+#[test]
+fn part_reads_with_the_declarations_of_the_whole() {
+    let whole = "Prefix: : <http://e.com/>\nOntology: <http://e.com/o>\n\
+                 Class: :A\n    SubClassOf: :p some :D\n\
+                 DataProperty: :p\n";
+    let part = "Prefix: : <http://e.com/>\nClass: :A\n    SubClassOf: :p some :D\n";
+    let build = crate::model::Build::new_rc();
+    let restriction = |decls: Option<super::Declarations<RcStr>>| {
+        let mut reader =
+            super::Reader::new(part.as_bytes(), crate::io::ParserConfiguration::new(&build));
+        if let Some(decls) = decls {
+            reader = reader.with_declarations(decls);
+        }
+        reader
+            .filter_map(|item| match item.unwrap() {
+                StreamComponent::Component(ac) => match ac.component {
+                    crate::model::Component::SubClassOf(s) => Some(format!("{:?}", s.sup)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .next()
+            .expect("a SubClassOf axiom")
+    };
+    assert!(restriction(None).starts_with("ObjectSomeValuesFrom"));
+    let decls = super::declarations(whole, &build);
+    assert!(restriction(Some(decls)).starts_with("DataSomeValuesFrom"));
+}
